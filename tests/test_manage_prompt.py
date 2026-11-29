@@ -340,5 +340,100 @@ class ManagePromptCLITest(unittest.TestCase):
         self.assertEqual(snapshot(self.root), before)
 
 
+    def test_uninstall_without_backup_dir_succeeds_for_fresh_install(self) -> None:
+        """A fresh install has no baseline config: a missing backup dir must not block removal."""
+        self.install()
+        shutil.rmtree(self.backups)
+        result = self.assert_success(self.run_cli("uninstall"))
+        self.assertEqual(result["status"], "removed")
+        self.assertFalse(self.target.exists())
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.config.exists())
+
+    def test_uninstall_without_backup_dir_succeeds_after_user_edits(self) -> None:
+        """User-edited config is restored via replace_field, which needs no baseline backup."""
+        self.write_config(PROVIDER_CONFIG)
+        self.install()
+        changed = self.config.read_text(encoding="utf-8").replace(
+            'base_url = "https://example.invalid/v1"', 'base_url = "https://changed.invalid/v2"'
+        )
+        self.config.write_text(changed, encoding="utf-8")
+        shutil.rmtree(self.backups)
+        result = self.assert_success(self.run_cli("uninstall"))
+        self.assertEqual(result["status"], "removed")
+        self.assertFalse(self.target.exists())
+        expected = PROVIDER_CONFIG.replace("https://example.invalid/v1", "https://changed.invalid/v2")
+        self.assertEqual(self.config.read_text(encoding="utf-8"), expected)
+
+    def test_uninstall_without_backup_dir_still_refuses_when_baseline_needed(self) -> None:
+        """A missing baseline is a real blocker when the original config must be restored."""
+        self.write_config(PROVIDER_CONFIG)
+        self.install()
+        shutil.rmtree(self.backups)
+        before = snapshot(self.root)
+        result = self.run_cli("uninstall")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_uninstall_dry_run_without_backup_dir_is_zero_write(self) -> None:
+        """Dry-run must also tolerate a missing backup dir without writing anything."""
+        self.install()
+        shutil.rmtree(self.backups)
+        before = snapshot(self.root)
+        result = self.assert_success(self.run_cli("uninstall", "--dry-run"))
+        self.assertEqual(result["status"], "dry_run")
+        self.assertEqual(snapshot(self.root), before)
+
+
+    def test_uninstall_succeeds_when_managed_profile_was_deleted(self) -> None:
+        """Deleting the managed profile must not deadlock uninstall."""
+        self.write_config(PROVIDER_CONFIG)
+        self.install()
+        self.target.unlink()
+        result = self.assert_success(self.run_cli("uninstall"))
+        self.assertEqual(result["status"], "removed")
+        self.assertFalse(self.target.exists())
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.config.read_text(encoding="utf-8"), PROVIDER_CONFIG)
+
+    def test_uninstall_succeeds_when_config_was_deleted(self) -> None:
+        """A deleted config stays deleted; uninstall only removes profile leftovers and state."""
+        self.install()
+        self.config.unlink()
+        result = self.assert_success(self.run_cli("uninstall"))
+        self.assertEqual(result["status"], "removed")
+        self.assertFalse(self.target.exists())
+        self.assertFalse(self.state.exists())
+        self.assertFalse(self.config.exists())
+
+    def test_uninstall_still_refuses_when_managed_prompt_was_edited(self) -> None:
+        """Edited content still blocks removal, because deleting it would lose the edits."""
+        self.install()
+        self.target.write_text("My local instruction edits.\n", encoding="utf-8")
+        self.assert_mutations_refuse_without_writes()
+
+    def test_install_refuses_when_managed_profile_was_deleted(self) -> None:
+        """Install keeps its overwrite protection; uninstall is the recovery path."""
+        self.install()
+        self.target.unlink()
+        before = snapshot(self.root)
+        result = self.run_cli("install")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(snapshot(self.root), before)
+
+
+    def test_doctor_human_output_reports_available_update(self) -> None:
+        self.install()
+        self.source.write_text(FIXTURE_PROMPT + "New version.\n", encoding="utf-8")
+        before = snapshot(self.root)
+        result = subprocess.run(
+            [sys.executable, str(self.script), "doctor", "--codex-dir", str(self.codex)],
+            cwd=self.repo, capture_output=True, text=True, timeout=20, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Update available", result.stdout)
+        self.assertEqual(snapshot(self.root), before)
+
+
 if __name__ == "__main__":
     unittest.main()
